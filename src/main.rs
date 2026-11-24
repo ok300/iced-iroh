@@ -68,7 +68,7 @@ enum ReceiverMessage {
 #[derive(Clone)]
 enum SenderMessage {
     InputChanged(String),
-    SendClicked,
+    PingClicked,
     PingAndSaveClicked,
     PongReceived(Result<Duration, String>),
     PingAndSaved(Result<Duration, String>, EndpointTicket),
@@ -99,7 +99,7 @@ impl IcedIrohApp {
     fn update_sender(&mut self, message: SenderMessage) -> Task<Message> {
         match message {
             SenderMessage::InputChanged(text) => self.on_input_changed(text),
-            SenderMessage::SendClicked => self.on_send_clicked(),
+            SenderMessage::PingClicked => self.on_ping_clicked(),
             SenderMessage::PingAndSaveClicked => self.on_ping_and_save_clicked(),
             SenderMessage::PongReceived(res) => self.on_pong_received(res),
             SenderMessage::PingAndSaved(res, ticket) => self.on_ping_and_saved(res, ticket),
@@ -154,7 +154,7 @@ impl IcedIrohApp {
         Task::none()
     }
 
-    fn on_send_clicked(&mut self) -> Task<Message> {
+    fn on_ping_clicked(&mut self) -> Task<Message> {
         match self.peer_ticket_for_selected_row() {
             Ok(Some(ticket)) => self.send_ping(ticket, false),
             Ok(None) => Task::none(),
@@ -275,7 +275,7 @@ impl IcedIrohApp {
 
     fn peer_view(&self) -> Element<'_, Message> {
         column![
-            button("Send").on_press(SenderMessage::SendClicked.into()),
+            button("Ping").on_press(SenderMessage::PingClicked.into()),
             text(&self.pong_output)
         ]
         .spacing(10)
@@ -400,11 +400,11 @@ mod tests {
     }
 
     #[test]
-    fn send_clicked_with_out_of_range_peer_index_reports_error() {
+    fn ping_clicked_with_out_of_range_peer_index_reports_error() {
         let mut app = IcedIrohApp::default();
         let _ = app.update(Message::MenuSelected(5));
 
-        let _ = app.update(SenderMessage::SendClicked.into());
+        let _ = app.update(SenderMessage::PingClicked.into());
 
         assert!(app.pong_output.contains("out of range"));
     }
@@ -623,14 +623,14 @@ mod tests {
     }
 
     #[test]
-    fn send_clicked_with_valid_peer_row_does_not_report_lookup_error() {
+    fn ping_clicked_with_valid_peer_row_does_not_report_lookup_error() {
         let mut app = IcedIrohApp::default();
         let _ = app.update(
             SenderMessage::PingAndSaved(Ok(Duration::from_millis(7)), test_ticket(1)).into(),
         );
         let _ = app.update(Message::MenuSelected(2));
 
-        let _ = app.update(SenderMessage::SendClicked.into());
+        let _ = app.update(SenderMessage::PingClicked.into());
 
         assert_eq!(app.pong_output, "");
     }
