@@ -211,24 +211,23 @@ impl IcedIrohApp {
     }
 
     fn on_ping_clicked(&mut self) -> Task<Message> {
-        match self.peer_for_selected_row() {
-            Ok(Some(peer)) => {
-                let addr = peer.addr.clone();
-                let conn = peer.conn.clone();
-                let id = addr.id;
-                match self.endpoint() {
-                    Some(ep) => Task::perform(run_ping(ep, addr, conn), move |(res, conn)| {
-                        SenderMessage::PeerPinged(res, id, conn).into()
-                    }),
-                    None => Task::none(),
-                }
-            }
-            Ok(None) => Task::none(),
+        let peer = match self.peer_for_selected_row() {
+            Ok(Some(peer)) => peer,
+            Ok(None) => return Task::none(),
             Err(err) => {
                 self.pong_output = err;
-                Task::none()
+                return Task::none();
             }
-        }
+        };
+        let addr = peer.addr.clone();
+        let conn = peer.conn.clone();
+        let id = addr.id;
+        let Some(ep) = self.endpoint() else {
+            return Task::none();
+        };
+        Task::perform(run_ping(ep, addr, conn), move |(res, conn)| {
+            SenderMessage::PeerPinged(res, id, conn).into()
+        })
     }
 
     /// Maps the selected sidebar row to a saved peer.
@@ -247,18 +246,15 @@ impl IcedIrohApp {
     }
 
     fn on_ping_and_save_clicked(&mut self) -> Task<Message> {
-        match self.decode_input_addr() {
-            Some(addr) => match self.endpoint() {
-                Some(ep) => {
-                    let task_addr = addr.clone();
-                    Task::perform(run_ping(ep, addr, None), move |(res, conn)| {
-                        SenderMessage::PingAndSaved(res, task_addr, conn).into()
-                    })
-                }
-                None => Task::none(),
-            },
-            None => Task::none(),
-        }
+        let Some(addr) = self.decode_input_addr() else {
+            return Task::none();
+        };
+        let Some(ep) = self.endpoint() else {
+            return Task::none();
+        };
+        Task::perform(run_ping(ep, addr.clone(), None), move |(res, conn)| {
+            SenderMessage::PingAndSaved(res, addr, conn).into()
+        })
     }
 
     fn decode_input_addr(&mut self) -> Option<EndpointAddr> {
