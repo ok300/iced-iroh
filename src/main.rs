@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use iced::{
     Color, Element, Length, Task, Theme, Widget,
@@ -7,7 +7,7 @@ use iced::{
     widget::{button, center_x, center_y, column, container, radio, row, text, text_input},
 };
 use iced_core::text::Wrapping;
-use iroh::{Endpoint, endpoint::presets, protocol::Router};
+use iroh::{Endpoint, EndpointAddr, EndpointId, endpoint::presets, protocol::Router};
 use iroh_ping::Ping;
 use iroh_tickets::{Ticket, endpoint::EndpointTicket};
 
@@ -39,7 +39,7 @@ struct IcedIrohApp {
     sender_input: String,
     pong_output: String,
     menu_selected: Option<usize>,
-    peers: Vec<EndpointTicket>,
+    peers: BTreeMap<EndpointId, EndpointAddr>,
 }
 
 #[derive(Default)]
@@ -68,10 +68,10 @@ enum ReceiverMessage {
 #[derive(Clone)]
 enum SenderMessage {
     InputChanged(String),
-    SendClicked,
+    PingClicked,
     PingAndSaveClicked,
     PongReceived(Result<Duration, String>),
-    PingAndSaved(Result<Duration, String>, EndpointTicket),
+    PingAndSaved(Result<Duration, String>, EndpointAddr),
 }
 
 impl IcedIrohApp {
@@ -99,31 +99,36 @@ impl IcedIrohApp {
     fn update_sender(&mut self, message: SenderMessage) -> Task<Message> {
         match message {
             SenderMessage::InputChanged(text) => self.on_input_changed(text),
-            SenderMessage::SendClicked => self.on_send_clicked(),
+            SenderMessage::PingClicked => self.on_ping_clicked(),
             SenderMessage::PingAndSaveClicked => self.on_ping_and_save_clicked(),
             SenderMessage::PongReceived(res) => self.on_pong_received(res),
-            SenderMessage::PingAndSaved(res, ticket) => self.on_ping_and_saved(res, ticket),
+            SenderMessage::PingAndSaved(res, addr) => self.on_ping_and_saved(res, addr),
         }
     }
 
     fn on_ping_and_saved(
         &mut self,
         res: Result<Duration, String>,
-        ticket: EndpointTicket,
+        addr: EndpointAddr,
     ) -> Task<Message> {
         if res.is_err() {
             return self.on_pong_received(res);
         }
 
-        let id = ticket.endpoint_addr().id;
-        let already_saved = self.peers.iter().any(|p| p.endpoint_addr().id == id);
-        if already_saved {
+        let id = addr.id;
+        if self.peers.contains_key(&id) {
             self.pong_output = format!("err: endpoint {id} is already a peer");
             return Task::none();
         }
 
-        self.peers.push(ticket);
+        self.add_peer(addr);
         self.on_pong_received(res)
+    }
+
+    /// Inserts a peer keyed by its endpoint id. Callers must check for
+    /// duplicates via `peers.contains_key` first.
+    fn add_peer(&mut self, addr: EndpointAddr) {
+        self.peers.insert(addr.id, addr);
     }
 
     fn on_receiver_started(&mut self, res: Result<Arc<Router>, String>) -> Task<Message> {
@@ -154,9 +159,9 @@ impl IcedIrohApp {
         Task::none()
     }
 
-    fn on_send_clicked(&mut self) -> Task<Message> {
-        match self.peer_ticket_for_selected_row() {
-            Ok(Some(ticket)) => self.send_ping(ticket, false),
+    fn on_ping_clicked(&mut self) -> Task<Message> {
+        match self.peer_for_selected_row() {
+            Ok(Some(addr)) => self.send_ping(addr.clone(), false),
             Ok(None) => Task::none(),
             Err(err) => {
                 self.pong_output = err;
@@ -165,12 +170,12 @@ impl IcedIrohApp {
         }
     }
 
-    /// Maps the selected sidebar row to a saved peer ticket.
+    /// Maps the selected sidebar row to a saved peer.
     /// Rows 0 and 1 are the built-in views; peer rows start at index 2.
-    fn peer_ticket_for_selected_row(&self) -> Result<Option<EndpointTicket>, String> {
+    fn peer_for_selected_row(&self) -> Result<Option<&EndpointAddr>, String> {
         match self.menu_selected {
-            Some(i) if i >= 2 => match self.peers.get(i - 2) {
-                Some(ticket) => Ok(Some(ticket.clone())),
+            Some(i) if i >= 2 => match self.peers.values().nth(i - 2) {
+                Some(addr) => Ok(Some(addr)),
                 None => Err(format!(
                     "err: selected peer {i} is out of range ({} peer(s) known)",
                     self.peers.len()
@@ -181,15 +186,15 @@ impl IcedIrohApp {
     }
 
     fn on_ping_and_save_clicked(&mut self) -> Task<Message> {
-        match self.decode_input_ticket() {
-            Some(ticket) => self.send_ping(ticket, true),
+        match self.decode_input_addr() {
+            Some(addr) => self.send_ping(addr, true),
             None => Task::none(),
         }
     }
 
-    fn decode_input_ticket(&mut self) -> Option<EndpointTicket> {
+    fn decode_input_addr(&mut self) -> Option<EndpointAddr> {
         match EndpointTicket::decode_string(&self.sender_input) {
-            Ok(ticket) => Some(ticket),
+            Ok(ticket) => Some(ticket.endpoint_addr().clone()),
             Err(e) => {
                 self.pong_output = format!("failed to parse ticket: {e}");
                 None
@@ -197,13 +202,13 @@ impl IcedIrohApp {
         }
     }
 
-    fn send_ping(&self, ticket: EndpointTicket, save: bool) -> Task<Message> {
+    fn send_ping(&self, addr: EndpointAddr, save: bool) -> Task<Message> {
         match &self.receiver_state {
             ReceiverState::Ready(router, _) => {
                 let send_ep = router.endpoint().clone();
 
-                Task::perform(run_sender(send_ep, ticket.clone()), move |res| {
-                    ping_result_message(res.map_err(|e| e.to_string()), ticket, save)
+                Task::perform(run_sender(send_ep, addr.clone()), move |res| {
+                    ping_result_message(res.map_err(|e| e.to_string()), addr, save)
                 })
             }
             _ => Task::none(),
@@ -231,8 +236,8 @@ impl IcedIrohApp {
             radio("This peer", 0, self.menu_selected, Message::MenuSelected).width(Length::Fill),
             radio("Add peer", 1, self.menu_selected, Message::MenuSelected).width(Length::Fill),
         ];
-        for (i, peer) in self.peers.iter().enumerate() {
-            let id = peer.endpoint_addr().id.to_string();
+        for (i, (id, _addr)) in self.peers.iter().enumerate() {
+            let id = id.to_string();
             let prefix = id.get(..8).unwrap_or(&id);
             let peer_label = format!("Peer {prefix}...");
             sidebar_rows = sidebar_rows.push(
@@ -275,7 +280,7 @@ impl IcedIrohApp {
 
     fn peer_view(&self) -> Element<'_, Message> {
         column![
-            button("Send").on_press(SenderMessage::SendClicked.into()),
+            button("Ping").on_press(SenderMessage::PingClicked.into()),
             text(&self.pong_output)
         ]
         .spacing(10)
@@ -318,13 +323,9 @@ impl IcedIrohApp {
     }
 }
 
-fn ping_result_message(
-    res: Result<Duration, String>,
-    ticket: EndpointTicket,
-    save: bool,
-) -> Message {
+fn ping_result_message(res: Result<Duration, String>, addr: EndpointAddr, save: bool) -> Message {
     if save {
-        SenderMessage::PingAndSaved(res, ticket).into()
+        SenderMessage::PingAndSaved(res, addr).into()
     } else {
         SenderMessage::PongReceived(res).into()
     }
@@ -351,10 +352,8 @@ async fn run_receiver() -> anyhow::Result<Arc<Router>> {
     Ok(Arc::new(router))
 }
 
-async fn run_sender(own_endpoint: Endpoint, ticket: EndpointTicket) -> anyhow::Result<Duration> {
-    Ping::new()
-        .ping(&own_endpoint, ticket.endpoint_addr().clone())
-        .await
+async fn run_sender(own_endpoint: Endpoint, addr: EndpointAddr) -> anyhow::Result<Duration> {
+    Ping::new().ping(&own_endpoint, addr).await
 }
 
 #[cfg(test)]
@@ -400,11 +399,11 @@ mod tests {
     }
 
     #[test]
-    fn send_clicked_with_out_of_range_peer_index_reports_error() {
+    fn ping_clicked_with_out_of_range_peer_index_reports_error() {
         let mut app = IcedIrohApp::default();
         let _ = app.update(Message::MenuSelected(5));
 
-        let _ = app.update(SenderMessage::SendClicked.into());
+        let _ = app.update(SenderMessage::PingClicked.into());
 
         assert!(app.pong_output.contains("out of range"));
     }
@@ -481,22 +480,21 @@ mod tests {
         let _ = app.view();
     }
 
-    fn test_ticket(byte: u8) -> EndpointTicket {
+    fn test_addr(byte: u8) -> EndpointAddr {
         let secret = SecretKey::from_bytes(&[byte; 32]);
-        EndpointTicket::new(EndpointAddr::new(secret.public()))
+        EndpointAddr::new(secret.public())
     }
 
     #[test]
     fn ping_and_saved_saves_new_peer_and_reports_rtt() {
         let mut app = IcedIrohApp::default();
-        let ticket = test_ticket(1);
+        let addr = test_addr(1);
 
-        let _ = app.update(
-            SenderMessage::PingAndSaved(Ok(Duration::from_millis(7)), ticket.clone()).into(),
-        );
+        let _ = app
+            .update(SenderMessage::PingAndSaved(Ok(Duration::from_millis(7)), addr.clone()).into());
 
         assert_eq!(app.peers.len(), 1);
-        assert_eq!(app.peers[0].endpoint_addr().id, ticket.endpoint_addr().id);
+        assert_eq!(app.peers.get(&addr.id), Some(&addr));
         assert_eq!(app.pong_output, "ping took: 7ms to complete");
     }
 
@@ -504,12 +502,10 @@ mod tests {
     fn ping_and_saved_saves_distinct_peers() {
         let mut app = IcedIrohApp::default();
 
-        let _ = app.update(
-            SenderMessage::PingAndSaved(Ok(Duration::from_millis(1)), test_ticket(1)).into(),
-        );
-        let _ = app.update(
-            SenderMessage::PingAndSaved(Ok(Duration::from_millis(2)), test_ticket(2)).into(),
-        );
+        let _ = app
+            .update(SenderMessage::PingAndSaved(Ok(Duration::from_millis(1)), test_addr(1)).into());
+        let _ = app
+            .update(SenderMessage::PingAndSaved(Ok(Duration::from_millis(2)), test_addr(2)).into());
 
         assert_eq!(app.peers.len(), 2);
     }
@@ -517,17 +513,15 @@ mod tests {
     #[test]
     fn ping_and_saved_with_already_saved_id_is_deduped() {
         let mut app = IcedIrohApp::default();
-        let ticket = test_ticket(1);
-        let _ = app.update(
-            SenderMessage::PingAndSaved(Ok(Duration::from_millis(7)), ticket.clone()).into(),
-        );
+        let addr = test_addr(1);
+        let _ = app
+            .update(SenderMessage::PingAndSaved(Ok(Duration::from_millis(7)), addr.clone()).into());
         assert_eq!(app.peers.len(), 1);
 
-        let _ = app.update(
-            SenderMessage::PingAndSaved(Ok(Duration::from_millis(9)), ticket.clone()).into(),
-        );
+        let _ = app
+            .update(SenderMessage::PingAndSaved(Ok(Duration::from_millis(9)), addr.clone()).into());
 
-        let id = ticket.endpoint_addr().id;
+        let id = addr.id;
         assert_eq!(app.peers.len(), 1, "duplicate peer must not be saved");
         assert_eq!(
             app.pong_output,
@@ -539,7 +533,7 @@ mod tests {
     fn ping_and_saved_with_error_does_not_save_peer() {
         let mut app = IcedIrohApp::default();
 
-        let _ = app.update(SenderMessage::PingAndSaved(Err("boom".into()), test_ticket(1)).into());
+        let _ = app.update(SenderMessage::PingAndSaved(Err("boom".into()), test_addr(1)).into());
 
         assert!(app.peers.is_empty());
         assert_eq!(app.pong_output, "err: boom");
@@ -547,14 +541,14 @@ mod tests {
 
     #[test]
     fn ping_result_message_routes_on_save_flag() {
-        let ticket = test_ticket(1);
+        let addr = test_addr(1);
 
         assert!(matches!(
-            ping_result_message(Ok(Duration::from_millis(1)), ticket.clone(), true),
+            ping_result_message(Ok(Duration::from_millis(1)), addr.clone(), true),
             Message::Sender(SenderMessage::PingAndSaved(Ok(_), _))
         ));
         assert!(matches!(
-            ping_result_message(Ok(Duration::from_millis(1)), ticket, false),
+            ping_result_message(Ok(Duration::from_millis(1)), addr, false),
             Message::Sender(SenderMessage::PongReceived(Ok(_)))
         ));
     }
@@ -562,9 +556,8 @@ mod tests {
     #[test]
     fn sidebar_peer_row_selected_sets_menu_and_clears_pong_output() {
         let mut app = IcedIrohApp::default();
-        let _ = app.update(
-            SenderMessage::PingAndSaved(Ok(Duration::from_millis(7)), test_ticket(1)).into(),
-        );
+        let _ = app
+            .update(SenderMessage::PingAndSaved(Ok(Duration::from_millis(7)), test_addr(1)).into());
         assert!(!app.pong_output.is_empty());
 
         let _ = app.update(Message::MenuSelected(2));
@@ -574,46 +567,37 @@ mod tests {
     }
 
     #[test]
-    fn peer_ticket_for_selected_row_returns_saved_peer() {
+    fn peer_row_resolves_to_saved_peer() {
         let mut app = IcedIrohApp::default();
-        let t1 = test_ticket(1);
-        let t2 = test_ticket(2);
-        app.peers.push(t1.clone());
-        app.peers.push(t2.clone());
+        let addr = test_addr(1);
+        app.add_peer(addr.clone());
+        let _ = app.update(Message::MenuSelected(2));
 
-        for (row, expected) in [(2usize, &t1), (3, &t2)] {
-            let _ = app.update(Message::MenuSelected(row));
-            let found = app.peer_ticket_for_selected_row().ok().flatten();
-            assert_eq!(
-                found.map(|t| t.endpoint_addr().id),
-                Some(expected.endpoint_addr().id),
-                "row {row} must map to its peer ticket"
-            );
-        }
+        assert_eq!(app.peer_for_selected_row().unwrap(), Some(&addr));
     }
 
     #[test]
-    fn peer_ticket_for_selected_row_returns_none_for_builtin_rows() {
+    fn peer_for_selected_row_returns_none_for_builtin_rows() {
         let mut app = IcedIrohApp::default();
-        app.peers.push(test_ticket(1));
+        app.add_peer(test_addr(1));
 
         for row in [0, 1] {
             let _ = app.update(Message::MenuSelected(row));
-            assert!(matches!(app.peer_ticket_for_selected_row(), Ok(None)));
+            assert!(matches!(app.peer_for_selected_row(), Ok(None)));
         }
 
         app.menu_selected = None;
-        assert!(matches!(app.peer_ticket_for_selected_row(), Ok(None)));
+        assert!(matches!(app.peer_for_selected_row(), Ok(None)));
     }
 
     #[test]
-    fn peer_ticket_for_selected_row_errors_when_peer_index_out_of_range() {
+    fn peer_for_selected_row_errors_when_peer_index_out_of_range() {
         let mut app = IcedIrohApp::default();
-        app.peers.push(test_ticket(1));
+        app.add_peer(test_addr(1));
 
         let _ = app.update(Message::MenuSelected(3));
 
-        match app.peer_ticket_for_selected_row() {
+        match app.peer_for_selected_row() {
             Err(err) => {
                 assert!(err.contains("out of range"));
                 assert!(err.contains("1 peer(s) known"));
@@ -623,14 +607,13 @@ mod tests {
     }
 
     #[test]
-    fn send_clicked_with_valid_peer_row_does_not_report_lookup_error() {
+    fn ping_clicked_with_valid_peer_row_does_not_report_lookup_error() {
         let mut app = IcedIrohApp::default();
-        let _ = app.update(
-            SenderMessage::PingAndSaved(Ok(Duration::from_millis(7)), test_ticket(1)).into(),
-        );
+        let _ = app
+            .update(SenderMessage::PingAndSaved(Ok(Duration::from_millis(7)), test_addr(1)).into());
         let _ = app.update(Message::MenuSelected(2));
 
-        let _ = app.update(SenderMessage::SendClicked.into());
+        let _ = app.update(SenderMessage::PingClicked.into());
 
         assert_eq!(app.pong_output, "");
     }
