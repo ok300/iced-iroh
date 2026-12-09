@@ -424,26 +424,21 @@ async fn run_ping(
     addr: EndpointAddr,
     conn: Option<Connection>,
 ) -> (Result<Duration, String>, Option<Connection>) {
-    match ping_via(ep, addr, conn).await {
-        Ok((rtt, conn)) => (Ok(rtt), Some(conn)),
-        Err(err) => (Err(err.to_string()), None),
-    }
-}
-
-async fn ping_via(
-    ep: Endpoint,
-    addr: EndpointAddr,
-    conn: Option<Connection>,
-) -> anyhow::Result<(Duration, Connection)> {
+    // Reuse the stored connection while it is still alive.
     if let Some(conn) = conn
         && conn.close_reason().is_none()
         && let Ok(rtt) = ping_over(&conn).await
     {
-        return Ok((rtt, conn));
+        return (Ok(rtt), Some(conn));
     }
-    let conn = ep.connect(addr, PING_ALPN).await?;
-    let rtt = ping_over(&conn).await?;
-    Ok((rtt, conn))
+    // Otherwise (re)connect and keep the new connection warm.
+    match ep.connect(addr, PING_ALPN).await {
+        Ok(conn) => match ping_over(&conn).await {
+            Ok(rtt) => (Ok(rtt), Some(conn)),
+            Err(err) => (Err(err.to_string()), None),
+        },
+        Err(err) => (Err(err.to_string()), None),
+    }
 }
 
 /// Sends PING on a fresh bidirectional stream of an existing connection
