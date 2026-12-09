@@ -1,4 +1,8 @@
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use iced::{
     Color, Element, Length, Task, Theme, Widget,
@@ -7,9 +11,15 @@ use iced::{
     widget::{button, center_x, center_y, column, container, radio, row, text, text_input},
 };
 use iced_core::text::Wrapping;
-use iroh::{Endpoint, EndpointAddr, EndpointId, endpoint::presets, protocol::Router};
-use iroh_ping::Ping;
+use iroh::{
+    Endpoint, EndpointAddr, EndpointId,
+    endpoint::{Connection, presets},
+    protocol::{AcceptError, ProtocolHandler, Router},
+};
 use iroh_tickets::{Ticket, endpoint::EndpointTicket};
+
+/// ALPN for our ping protocol.
+const PING_ALPN: &[u8] = b"iced-iroh/ping/0";
 
 fn main() -> iced::Result {
     tracing_subscriber::fmt::init();
@@ -39,7 +49,14 @@ struct IcedIrohApp {
     sender_input: String,
     pong_output: String,
     menu_selected: Option<usize>,
-    peers: BTreeMap<EndpointId, EndpointAddr>,
+    peers: BTreeMap<EndpointId, Peer>,
+}
+
+/// A saved peer: its address plus the QUIC connection kept warm so
+/// subsequent pings skip connection establishment.
+struct Peer {
+    addr: EndpointAddr,
+    conn: Option<Connection>,
 }
 
 #[derive(Default)]
@@ -70,8 +87,8 @@ enum SenderMessage {
     InputChanged(String),
     PingClicked,
     PingAndSaveClicked,
-    PongReceived(Result<Duration, String>),
-    PingAndSaved(Result<Duration, String>, EndpointAddr),
+    PeerPinged(Result<Duration, String>, EndpointId, Option<Connection>),
+    PingAndSaved(Result<Duration, String>, EndpointAddr, Option<Connection>),
 }
 
 impl IcedIrohApp {
@@ -101,8 +118,8 @@ impl IcedIrohApp {
             SenderMessage::InputChanged(text) => self.on_input_changed(text),
             SenderMessage::PingClicked => self.on_ping_clicked(),
             SenderMessage::PingAndSaveClicked => self.on_ping_and_save_clicked(),
-            SenderMessage::PongReceived(res) => self.on_pong_received(res),
-            SenderMessage::PingAndSaved(res, addr) => self.on_ping_and_saved(res, addr),
+            SenderMessage::PeerPinged(res, id, conn) => self.on_peer_pinged(res, id, conn),
+            SenderMessage::PingAndSaved(res, addr, conn) => self.on_ping_and_saved(res, addr, conn),
         }
     }
 
@@ -110,25 +127,59 @@ impl IcedIrohApp {
         &mut self,
         res: Result<Duration, String>,
         addr: EndpointAddr,
+        conn: Option<Connection>,
     ) -> Task<Message> {
-        if res.is_err() {
-            return self.on_pong_received(res);
+        match res {
+            Err(err) => self.set_pong_output(Err(err)),
+            Ok(rtt) => {
+                let id = addr.id;
+                if self.peers.contains_key(&id) {
+                    self.pong_output = format!("err: endpoint {id} is already a peer");
+                } else {
+                    self.add_peer(addr, conn);
+                    self.set_pong_output(Ok(rtt));
+                }
+            }
         }
+        Task::none()
+    }
 
-        let id = addr.id;
-        if self.peers.contains_key(&id) {
-            self.pong_output = format!("err: endpoint {id} is already a peer");
-            return Task::none();
+    fn on_peer_pinged(
+        &mut self,
+        res: Result<Duration, String>,
+        id: EndpointId,
+        conn: Option<Connection>,
+    ) -> Task<Message> {
+        // Store the (possibly re-established) connection back into the peer
+        // so the next ping reuses it.
+        if let (Ok(_), Some(conn)) = (&res, conn)
+            && let Some(peer) = self.peers.get_mut(&id)
+        {
+            peer.conn = Some(conn);
         }
-
-        self.add_peer(addr);
-        self.on_pong_received(res)
+        self.set_pong_output(res);
+        Task::none()
     }
 
     /// Inserts a peer keyed by its endpoint id. Callers must check for
     /// duplicates via `peers.contains_key` first.
-    fn add_peer(&mut self, addr: EndpointAddr) {
-        self.peers.insert(addr.id, addr);
+    fn add_peer(&mut self, addr: EndpointAddr, conn: Option<Connection>) {
+        self.peers.insert(addr.id, Peer { addr, conn });
+    }
+
+    fn set_pong_output(&mut self, res: Result<Duration, String>) {
+        self.pong_output = match res {
+            Ok(rtt) => format!("ping took: {rtt:?} to complete"),
+            Err(err) => format!("err: {err}"),
+        };
+    }
+
+    /// The shared endpoint handle, available once the receiver is ready.
+    fn endpoint(&self) -> Option<Endpoint> {
+        match &self.receiver_state {
+            ReceiverState::Ready(router, _) => Some(router.endpoint().clone()),
+            _ => None,
+        }
     }
 
     fn on_receiver_started(&mut self, res: Result<Arc<Router>, String>) -> Task<Message> {
@@ -161,7 +212,17 @@ impl IcedIrohApp {
 
     fn on_ping_clicked(&mut self) -> Task<Message> {
         match self.peer_for_selected_row() {
-            Ok(Some(addr)) => self.send_ping(addr.clone(), false),
+            Ok(Some(peer)) => {
+                let addr = peer.addr.clone();
+                let conn = peer.conn.clone();
+                let id = addr.id;
+                match self.endpoint() {
+                    Some(ep) => Task::perform(run_ping(ep, addr, conn), move |(res, conn)| {
+                        SenderMessage::PeerPinged(res, id, conn).into()
+                    }),
+                    None => Task::none(),
+                }
+            }
             Ok(None) => Task::none(),
             Err(err) => {
                 self.pong_output = err;
@@ -172,10 +233,10 @@ impl IcedIrohApp {
 
     /// Maps the selected sidebar row to a saved peer.
     /// Rows 0 and 1 are the built-in views; peer rows start at index 2.
-    fn peer_for_selected_row(&self) -> Result<Option<&EndpointAddr>, String> {
+    fn peer_for_selected_row(&self) -> Result<Option<&Peer>, String> {
         match self.menu_selected {
             Some(i) if i >= 2 => match self.peers.values().nth(i - 2) {
-                Some(addr) => Ok(Some(addr)),
+                Some(peer) => Ok(Some(peer)),
                 None => Err(format!(
                     "err: selected peer {i} is out of range ({} peer(s) known)",
                     self.peers.len()
@@ -187,7 +248,15 @@ impl IcedIrohApp {
 
     fn on_ping_and_save_clicked(&mut self) -> Task<Message> {
         match self.decode_input_addr() {
-            Some(addr) => self.send_ping(addr, true),
+            Some(addr) => match self.endpoint() {
+                Some(ep) => {
+                    let task_addr = addr.clone();
+                    Task::perform(run_ping(ep, addr, None), move |(res, conn)| {
+                        SenderMessage::PingAndSaved(res, task_addr, conn).into()
+                    })
+                }
+                None => Task::none(),
+            },
             None => Task::none(),
         }
     }
@@ -202,28 +271,6 @@ impl IcedIrohApp {
         }
     }
 
-    fn send_ping(&self, addr: EndpointAddr, save: bool) -> Task<Message> {
-        match &self.receiver_state {
-            ReceiverState::Ready(router, _) => {
-                let send_ep = router.endpoint().clone();
-
-                Task::perform(run_sender(send_ep, addr.clone()), move |res| {
-                    ping_result_message(res.map_err(|e| e.to_string()), addr, save)
-                })
-            }
-            _ => Task::none(),
-        }
-    }
-
-    fn on_pong_received(&mut self, res: Result<Duration, String>) -> Task<Message> {
-        self.pong_output = match res {
-            Ok(rtt) => format!("ping took: {rtt:?} to complete"),
-            Err(err) => format!("err: {err}"),
-        };
-
-        Task::none()
-    }
-
     fn ticket_string(&self) -> String {
         match &self.receiver_state {
             ReceiverState::Ready(_, ticket) => ticket.clone(),
@@ -236,7 +283,7 @@ impl IcedIrohApp {
             radio("This peer", 0, self.menu_selected, Message::MenuSelected).width(Length::Fill),
             radio("Add peer", 1, self.menu_selected, Message::MenuSelected).width(Length::Fill),
         ];
-        for (i, (id, _addr)) in self.peers.iter().enumerate() {
+        for (i, (id, _peer)) in self.peers.iter().enumerate() {
             let id = id.to_string();
             let prefix = id.get(..8).unwrap_or(&id);
             let peer_label = format!("Peer {prefix}...");
@@ -323,14 +370,6 @@ impl IcedIrohApp {
     }
 }
 
-fn ping_result_message(res: Result<Duration, String>, addr: EndpointAddr, save: bool) -> Message {
-    if save {
-        SenderMessage::PingAndSaved(res, addr).into()
-    } else {
-        SenderMessage::PongReceived(res).into()
-    }
-}
-
 fn ticket_copied_message(result: Result<(), clipboard::Error>) -> Message {
     let res = match result {
         Ok(()) => Ok(()),
@@ -344,16 +383,82 @@ async fn run_receiver() -> anyhow::Result<Arc<Router>> {
     let endpoint = Endpoint::bind(presets::N0).await?;
     endpoint.online().await;
 
-    let ping = Ping::new();
     let router = Router::builder(endpoint)
-        .accept(iroh_ping::ALPN, ping)
+        .accept(PING_ALPN, PingProtocol)
         .spawn();
 
     Ok(Arc::new(router))
 }
 
-async fn run_sender(own_endpoint: Endpoint, addr: EndpointAddr) -> anyhow::Result<Duration> {
-    Ping::new().ping(&own_endpoint, addr).await
+/// Serves PING/PONG exchanges on every bidirectional stream of a
+/// connection, so clients can keep one connection open and ping over
+/// fresh streams instead of reconnecting for every ping.
+#[derive(Debug, Clone, Default)]
+struct PingProtocol;
+
+impl ProtocolHandler for PingProtocol {
+    async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        loop {
+            let (mut send, mut recv) = match connection.accept_bi().await {
+                Ok(streams) => streams,
+                // The peer closed the connection.
+                Err(_) => return Ok(()),
+            };
+            let req = recv.read_to_end(4).await.map_err(AcceptError::from_err)?;
+            if req != b"PING" {
+                continue;
+            }
+            send.write_all(b"PONG")
+                .await
+                .map_err(AcceptError::from_err)?;
+            send.finish()?;
+        }
+    }
+}
+
+/// Pings `addr`, reusing the stored connection when it is still alive and
+/// (re)connecting otherwise. Returns the measured RTT together with the
+/// connection to keep warm in the peers map.
+async fn run_ping(
+    ep: Endpoint,
+    addr: EndpointAddr,
+    conn: Option<Connection>,
+) -> (Result<Duration, String>, Option<Connection>) {
+    match ping_via(ep, addr, conn).await {
+        Ok((rtt, conn)) => (Ok(rtt), Some(conn)),
+        Err(err) => (Err(err.to_string()), None),
+    }
+}
+
+async fn ping_via(
+    ep: Endpoint,
+    addr: EndpointAddr,
+    conn: Option<Connection>,
+) -> anyhow::Result<(Duration, Connection)> {
+    if let Some(conn) = conn
+        && conn.close_reason().is_none()
+        && let Ok(rtt) = ping_over(&conn).await
+    {
+        return Ok((rtt, conn));
+    }
+    let conn = ep.connect(addr, PING_ALPN).await?;
+    let rtt = ping_over(&conn).await?;
+    Ok((rtt, conn))
+}
+
+/// Sends PING on a fresh bidirectional stream of an existing connection
+/// and measures the round trip until PONG arrives.
+async fn ping_over(conn: &Connection) -> anyhow::Result<Duration> {
+    let (mut send, mut recv) = conn.open_bi().await?;
+    let start = Instant::now();
+    send.write_all(b"PING").await?;
+    send.finish()?;
+    let response = recv.read_to_end(4).await?;
+    anyhow::ensure!(
+        response == b"PONG",
+        "unexpected ping response: {response:?}"
+    );
+    Ok(start.elapsed())
 }
 
 #[cfg(test)]
@@ -371,19 +476,22 @@ mod tests {
     }
 
     #[test]
-    fn pong_received_ok_formats_rtt() {
+    fn peer_pinged_ok_formats_rtt() {
         let mut app = IcedIrohApp::default();
+        let id = test_addr(1).id;
 
-        let _ = app.update(SenderMessage::PongReceived(Ok(Duration::from_millis(42))).into());
+        let _ =
+            app.update(SenderMessage::PeerPinged(Ok(Duration::from_millis(42)), id, None).into());
 
         assert_eq!(app.pong_output, "ping took: 42ms to complete");
     }
 
     #[test]
-    fn pong_received_err_formats_error() {
+    fn peer_pinged_err_formats_error() {
         let mut app = IcedIrohApp::default();
+        let id = test_addr(1).id;
 
-        let _ = app.update(SenderMessage::PongReceived(Err("boom".into())).into());
+        let _ = app.update(SenderMessage::PeerPinged(Err("boom".into()), id, None).into());
 
         assert_eq!(app.pong_output, "err: boom");
     }
@@ -459,7 +567,9 @@ mod tests {
     #[test]
     fn sidebar_row_selected_clears_pong_output() {
         let mut app = IcedIrohApp::default();
-        let _ = app.update(SenderMessage::PongReceived(Ok(Duration::from_millis(42))).into());
+        let id = test_addr(1).id;
+        let _ =
+            app.update(SenderMessage::PeerPinged(Ok(Duration::from_millis(42)), id, None).into());
         assert!(!app.pong_output.is_empty());
 
         let _ = app.update(Message::MenuSelected(1));
@@ -490,11 +600,12 @@ mod tests {
         let mut app = IcedIrohApp::default();
         let addr = test_addr(1);
 
-        let _ = app
-            .update(SenderMessage::PingAndSaved(Ok(Duration::from_millis(7)), addr.clone()).into());
+        let _ = app.update(
+            SenderMessage::PingAndSaved(Ok(Duration::from_millis(7)), addr.clone(), None).into(),
+        );
 
         assert_eq!(app.peers.len(), 1);
-        assert_eq!(app.peers.get(&addr.id), Some(&addr));
+        assert_eq!(app.peers.get(&addr.id).map(|p| &p.addr), Some(&addr));
         assert_eq!(app.pong_output, "ping took: 7ms to complete");
     }
 
@@ -502,10 +613,12 @@ mod tests {
     fn ping_and_saved_saves_distinct_peers() {
         let mut app = IcedIrohApp::default();
 
-        let _ = app
-            .update(SenderMessage::PingAndSaved(Ok(Duration::from_millis(1)), test_addr(1)).into());
-        let _ = app
-            .update(SenderMessage::PingAndSaved(Ok(Duration::from_millis(2)), test_addr(2)).into());
+        let _ = app.update(
+            SenderMessage::PingAndSaved(Ok(Duration::from_millis(1)), test_addr(1), None).into(),
+        );
+        let _ = app.update(
+            SenderMessage::PingAndSaved(Ok(Duration::from_millis(2)), test_addr(2), None).into(),
+        );
 
         assert_eq!(app.peers.len(), 2);
     }
@@ -514,12 +627,14 @@ mod tests {
     fn ping_and_saved_with_already_saved_id_is_deduped() {
         let mut app = IcedIrohApp::default();
         let addr = test_addr(1);
-        let _ = app
-            .update(SenderMessage::PingAndSaved(Ok(Duration::from_millis(7)), addr.clone()).into());
+        let _ = app.update(
+            SenderMessage::PingAndSaved(Ok(Duration::from_millis(7)), addr.clone(), None).into(),
+        );
         assert_eq!(app.peers.len(), 1);
 
-        let _ = app
-            .update(SenderMessage::PingAndSaved(Ok(Duration::from_millis(9)), addr.clone()).into());
+        let _ = app.update(
+            SenderMessage::PingAndSaved(Ok(Duration::from_millis(9)), addr.clone(), None).into(),
+        );
 
         let id = addr.id;
         assert_eq!(app.peers.len(), 1, "duplicate peer must not be saved");
@@ -533,31 +648,19 @@ mod tests {
     fn ping_and_saved_with_error_does_not_save_peer() {
         let mut app = IcedIrohApp::default();
 
-        let _ = app.update(SenderMessage::PingAndSaved(Err("boom".into()), test_addr(1)).into());
+        let _ =
+            app.update(SenderMessage::PingAndSaved(Err("boom".into()), test_addr(1), None).into());
 
         assert!(app.peers.is_empty());
         assert_eq!(app.pong_output, "err: boom");
     }
 
     #[test]
-    fn ping_result_message_routes_on_save_flag() {
-        let addr = test_addr(1);
-
-        assert!(matches!(
-            ping_result_message(Ok(Duration::from_millis(1)), addr.clone(), true),
-            Message::Sender(SenderMessage::PingAndSaved(Ok(_), _))
-        ));
-        assert!(matches!(
-            ping_result_message(Ok(Duration::from_millis(1)), addr, false),
-            Message::Sender(SenderMessage::PongReceived(Ok(_)))
-        ));
-    }
-
-    #[test]
     fn sidebar_peer_row_selected_sets_menu_and_clears_pong_output() {
         let mut app = IcedIrohApp::default();
-        let _ = app
-            .update(SenderMessage::PingAndSaved(Ok(Duration::from_millis(7)), test_addr(1)).into());
+        let _ = app.update(
+            SenderMessage::PingAndSaved(Ok(Duration::from_millis(7)), test_addr(1), None).into(),
+        );
         assert!(!app.pong_output.is_empty());
 
         let _ = app.update(Message::MenuSelected(2));
@@ -570,16 +673,19 @@ mod tests {
     fn peer_row_resolves_to_saved_peer() {
         let mut app = IcedIrohApp::default();
         let addr = test_addr(1);
-        app.add_peer(addr.clone());
+        app.add_peer(addr.clone(), None);
         let _ = app.update(Message::MenuSelected(2));
 
-        assert_eq!(app.peer_for_selected_row().unwrap(), Some(&addr));
+        assert_eq!(
+            app.peer_for_selected_row().unwrap().map(|p| &p.addr),
+            Some(&addr)
+        );
     }
 
     #[test]
     fn peer_for_selected_row_returns_none_for_builtin_rows() {
         let mut app = IcedIrohApp::default();
-        app.add_peer(test_addr(1));
+        app.add_peer(test_addr(1), None);
 
         for row in [0, 1] {
             let _ = app.update(Message::MenuSelected(row));
@@ -593,7 +699,7 @@ mod tests {
     #[test]
     fn peer_for_selected_row_errors_when_peer_index_out_of_range() {
         let mut app = IcedIrohApp::default();
-        app.add_peer(test_addr(1));
+        app.add_peer(test_addr(1), None);
 
         let _ = app.update(Message::MenuSelected(3));
 
@@ -609,8 +715,9 @@ mod tests {
     #[test]
     fn ping_clicked_with_valid_peer_row_does_not_report_lookup_error() {
         let mut app = IcedIrohApp::default();
-        let _ = app
-            .update(SenderMessage::PingAndSaved(Ok(Duration::from_millis(7)), test_addr(1)).into());
+        let _ = app.update(
+            SenderMessage::PingAndSaved(Ok(Duration::from_millis(7)), test_addr(1), None).into(),
+        );
         let _ = app.update(Message::MenuSelected(2));
 
         let _ = app.update(SenderMessage::PingClicked.into());
