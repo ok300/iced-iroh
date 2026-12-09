@@ -1804,6 +1804,7 @@ dependencies = [
  "iced_core",
  "iroh",
  "iroh-tickets",
+ "tokio",
  "tracing-subscriber",
 ]
 

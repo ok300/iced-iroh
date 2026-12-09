@@ -394,21 +394,29 @@ struct PingProtocol;
 
 impl ProtocolHandler for PingProtocol {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
-        loop {
-            let (mut send, mut recv) = match connection.accept_bi().await {
-                Ok(streams) => streams,
-                // The peer closed the connection.
-                Err(_) => return Ok(()),
-            };
-            let req = recv.read_to_end(4).await.map_err(AcceptError::from_err)?;
-            if req != b"PING" {
-                continue;
-            }
-            send.write_all(b"PONG")
-                .await
-                .map_err(AcceptError::from_err)?;
-            send.finish()?;
+        while let Ok(streams) = connection.accept_bi().await {
+            self.serve_stream(streams).await?;
         }
+        // The peer closed the connection.
+        Ok(())
+    }
+}
+
+impl PingProtocol {
+    /// Serves a single PING/PONG exchange on one bidirectional stream.
+    async fn serve_stream(
+        &self,
+        (mut send, mut recv): (iroh::endpoint::SendStream, iroh::endpoint::RecvStream),
+    ) -> Result<(), AcceptError> {
+        let req = recv.read_to_end(4).await.map_err(AcceptError::from_err)?;
+        if req != b"PING" {
+            return Ok(());
+        }
+        send.write_all(b"PONG")
+            .await
+            .map_err(AcceptError::from_err)?;
+        send.finish()?;
+        Ok(())
     }
 }
 
@@ -421,18 +429,23 @@ async fn run_ping(
     conn: Option<Connection>,
 ) -> (Result<Duration, String>, Option<Connection>) {
     // Reuse the stored connection while it is still alive.
-    if let Some(conn) = conn
-        && conn.close_reason().is_none()
+    if let Some(conn) = conn.filter(|c| c.close_reason().is_none())
         && let Ok(rtt) = ping_over(&conn).await
     {
         return (Ok(rtt), Some(conn));
     }
     // Otherwise (re)connect and keep the new connection warm.
     match ep.connect(addr, PING_ALPN).await {
-        Ok(conn) => match ping_over(&conn).await {
-            Ok(rtt) => (Ok(rtt), Some(conn)),
-            Err(err) => (Err(err.to_string()), None),
-        },
+        Ok(conn) => ping_conn(conn).await,
+        Err(err) => (Err(err.to_string()), None),
+    }
+}
+
+/// Pings over a freshly established connection and returns the RTT together
+/// with the connection to keep warm.
+async fn ping_conn(conn: Connection) -> (Result<Duration, String>, Option<Connection>) {
+    match ping_over(&conn).await {
+        Ok(rtt) => (Ok(rtt), Some(conn)),
         Err(err) => (Err(err.to_string()), None),
     }
 }
@@ -701,6 +714,29 @@ mod tests {
             }
             Ok(_) => panic!("row 3 has no saved peer"),
         }
+    }
+
+    #[tokio::test]
+    async fn ping_roundtrip_over_loopback_reuses_warm_connection() {
+        let server = Endpoint::bind(presets::N0).await.unwrap();
+        let router = Router::builder(server.clone())
+            .accept(PING_ALPN, PingProtocol)
+            .spawn();
+        // Direct addresses are available as soon as the endpoint is bound,
+        // so no relay round-trip is needed for a local ping.
+        let addr = server.addr();
+
+        let client = Endpoint::bind(presets::N0).await.unwrap();
+        let (res, conn) = run_ping(client.clone(), addr.clone(), None).await;
+        assert!(res.is_ok(), "initial ping failed: {res:?}");
+        let conn = conn.expect("successful ping keeps the connection warm");
+
+        // The second ping reuses the stored connection.
+        let (res, conn) = run_ping(client, addr, Some(conn)).await;
+        assert!(res.is_ok(), "warm ping failed: {res:?}");
+        assert!(conn.is_some());
+
+        router.shutdown().await.unwrap();
     }
 
     #[test]
