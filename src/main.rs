@@ -389,7 +389,7 @@ async fn run_receiver() -> anyhow::Result<Arc<Router>> {
 /// Serves PING/PONG exchanges on every bidirectional stream of a
 /// connection, so clients can keep one connection open and ping over
 /// fresh streams instead of reconnecting for every ping.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct PingProtocol;
 
 impl ProtocolHandler for PingProtocol {
