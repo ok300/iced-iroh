@@ -13,7 +13,7 @@ use iced::{
 use iced_core::text::Wrapping;
 use iroh::{
     Endpoint, EndpointAddr, EndpointId,
-    endpoint::{Connection, presets},
+    endpoint::{Connection, RecvStream, SendStream, presets},
     protocol::{AcceptError, ProtocolHandler, Router},
 };
 use iroh_tickets::{Ticket, endpoint::EndpointTicket};
@@ -403,7 +403,7 @@ impl PingProtocol {
     /// Serves a single PING/PONG exchange on one bidirectional stream.
     async fn serve_stream(
         &self,
-        (mut send, mut recv): (iroh::endpoint::SendStream, iroh::endpoint::RecvStream),
+        (mut send, mut recv): (SendStream, RecvStream),
     ) -> Result<(), AcceptError> {
         let req = recv.read_to_end(4).await.map_err(AcceptError::from_err)?;
         if req != b"PING" {
