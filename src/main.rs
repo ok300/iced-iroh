@@ -279,7 +279,7 @@ impl IcedIrohApp {
             radio("This peer", 0, self.menu_selected, Message::MenuSelected).width(Length::Fill),
             radio("Add peer", 1, self.menu_selected, Message::MenuSelected).width(Length::Fill),
         ];
-        for (i, (id, _peer)) in self.peers.iter().enumerate() {
+        for (i, id) in self.peers.keys().enumerate() {
             let id = id.to_string();
             let prefix = id.get(..8).unwrap_or(&id);
             let peer_label = format!("Peer {prefix}...");
