@@ -92,8 +92,8 @@ enum SenderMessage {
 }
 
 impl IcedIrohApp {
-    fn update(&mut self, message: Message) -> Task<Message> {
-        match message {
+    fn update(&mut self, message: impl Into<Message>) -> Task<Message> {
+        match message.into() {
             Message::Receiver(message) => self.update_receiver(message),
             Message::Sender(message) => self.update_sender(message),
             Message::MenuSelected(row) => {
@@ -469,7 +469,7 @@ mod tests {
     fn input_changed_updates_sender_input() {
         let mut app = IcedIrohApp::default();
 
-        let _ = app.update(SenderMessage::InputChanged("ticket".into()).into());
+        let _ = app.update(SenderMessage::InputChanged("ticket".into()));
 
         assert_eq!(app.sender_input, "ticket");
     }
@@ -479,8 +479,7 @@ mod tests {
         let mut app = IcedIrohApp::default();
         let id = test_addr(1).id;
 
-        let _ =
-            app.update(SenderMessage::PeerPinged(Ok(Duration::from_millis(42)), id, None).into());
+        let _ = app.update(SenderMessage::PeerPinged(Ok(millis(42)), id, None));
 
         assert_eq!(app.pong_output, "ping took: 42ms to complete");
     }
@@ -490,7 +489,7 @@ mod tests {
         let mut app = IcedIrohApp::default();
         let id = test_addr(1).id;
 
-        let _ = app.update(SenderMessage::PeerPinged(Err("boom".into()), id, None).into());
+        let _ = app.update(SenderMessage::PeerPinged(Err("boom".into()), id, None));
 
         assert_eq!(app.pong_output, "err: boom");
     }
@@ -498,9 +497,9 @@ mod tests {
     #[test]
     fn ping_and_save_clicked_with_invalid_ticket_reports_error() {
         let mut app = IcedIrohApp::default();
-        let _ = app.update(SenderMessage::InputChanged("not-a-ticket".into()).into());
+        let _ = app.update(SenderMessage::InputChanged("not-a-ticket".into()));
 
-        let _ = app.update(SenderMessage::PingAndSaveClicked.into());
+        let _ = app.update(SenderMessage::PingAndSaveClicked);
 
         assert!(app.pong_output.contains("failed to parse ticket"));
     }
@@ -510,7 +509,7 @@ mod tests {
         let mut app = IcedIrohApp::default();
         let _ = app.update(Message::MenuSelected(5));
 
-        let _ = app.update(SenderMessage::PingClicked.into());
+        let _ = app.update(SenderMessage::PingClicked);
 
         assert!(app.pong_output.contains("out of range"));
     }
@@ -519,10 +518,10 @@ mod tests {
     fn ticket_copied_toggles_flag() {
         let mut app = IcedIrohApp::default();
 
-        let _ = app.update(ReceiverMessage::TicketCopied(Ok(())).into());
+        let _ = app.update(ReceiverMessage::TicketCopied(Ok(())));
         assert!(app.ticket_copied);
 
-        let _ = app.update(ReceiverMessage::TicketCopied(Err("nope".into())).into());
+        let _ = app.update(ReceiverMessage::TicketCopied(Err("nope".into())));
         assert!(!app.ticket_copied);
     }
 
@@ -530,7 +529,7 @@ mod tests {
     fn receiver_started_error_sets_error_state() {
         let mut app = IcedIrohApp::default();
 
-        let _ = app.update(ReceiverMessage::ReceiverStarted(Err("fail".into())).into());
+        let _ = app.update(ReceiverMessage::ReceiverStarted(Err("fail".into())));
 
         assert!(matches!(&app.receiver_state, ReceiverState::Error(err) if err == "fail"));
     }
@@ -546,7 +545,7 @@ mod tests {
     fn copy_ticket_without_ready_state_copies_empty_string() {
         let mut app = IcedIrohApp::default();
 
-        let _ = app.update(ReceiverMessage::CopyTicket.into());
+        let _ = app.update(ReceiverMessage::CopyTicket);
 
         assert_eq!(app.ticket_string(), "");
     }
@@ -567,8 +566,7 @@ mod tests {
     fn sidebar_row_selected_clears_pong_output() {
         let mut app = IcedIrohApp::default();
         let id = test_addr(1).id;
-        let _ =
-            app.update(SenderMessage::PeerPinged(Ok(Duration::from_millis(42)), id, None).into());
+        let _ = app.update(SenderMessage::PeerPinged(Ok(millis(42)), id, None));
         assert!(!app.pong_output.is_empty());
 
         let _ = app.update(Message::MenuSelected(1));
@@ -589,6 +587,10 @@ mod tests {
         let _ = app.view();
     }
 
+    fn millis(ms: u64) -> Duration {
+        Duration::from_millis(ms)
+    }
+
     fn test_addr(byte: u8) -> EndpointAddr {
         let secret = SecretKey::from_bytes(&[byte; 32]);
         EndpointAddr::new(secret.public())
@@ -599,9 +601,11 @@ mod tests {
         let mut app = IcedIrohApp::default();
         let addr = test_addr(1);
 
-        let _ = app.update(
-            SenderMessage::PingAndSaved(Ok(Duration::from_millis(7)), addr.clone(), None).into(),
-        );
+        let _ = app.update(SenderMessage::PingAndSaved(
+            Ok(millis(7)),
+            addr.clone(),
+            None,
+        ));
 
         assert_eq!(app.peers.len(), 1);
         assert_eq!(app.peers.get(&addr.id).map(|p| &p.addr), Some(&addr));
@@ -612,12 +616,16 @@ mod tests {
     fn ping_and_saved_saves_distinct_peers() {
         let mut app = IcedIrohApp::default();
 
-        let _ = app.update(
-            SenderMessage::PingAndSaved(Ok(Duration::from_millis(1)), test_addr(1), None).into(),
-        );
-        let _ = app.update(
-            SenderMessage::PingAndSaved(Ok(Duration::from_millis(2)), test_addr(2), None).into(),
-        );
+        let _ = app.update(SenderMessage::PingAndSaved(
+            Ok(millis(1)),
+            test_addr(1),
+            None,
+        ));
+        let _ = app.update(SenderMessage::PingAndSaved(
+            Ok(millis(2)),
+            test_addr(2),
+            None,
+        ));
 
         assert_eq!(app.peers.len(), 2);
     }
@@ -626,14 +634,18 @@ mod tests {
     fn ping_and_saved_with_already_saved_id_is_deduped() {
         let mut app = IcedIrohApp::default();
         let addr = test_addr(1);
-        let _ = app.update(
-            SenderMessage::PingAndSaved(Ok(Duration::from_millis(7)), addr.clone(), None).into(),
-        );
+        let _ = app.update(SenderMessage::PingAndSaved(
+            Ok(millis(7)),
+            addr.clone(),
+            None,
+        ));
         assert_eq!(app.peers.len(), 1);
 
-        let _ = app.update(
-            SenderMessage::PingAndSaved(Ok(Duration::from_millis(9)), addr.clone(), None).into(),
-        );
+        let _ = app.update(SenderMessage::PingAndSaved(
+            Ok(millis(9)),
+            addr.clone(),
+            None,
+        ));
 
         let id = addr.id;
         assert_eq!(app.peers.len(), 1, "duplicate peer must not be saved");
@@ -647,8 +659,11 @@ mod tests {
     fn ping_and_saved_with_error_does_not_save_peer() {
         let mut app = IcedIrohApp::default();
 
-        let _ =
-            app.update(SenderMessage::PingAndSaved(Err("boom".into()), test_addr(1), None).into());
+        let _ = app.update(SenderMessage::PingAndSaved(
+            Err("boom".into()),
+            test_addr(1),
+            None,
+        ));
 
         assert!(app.peers.is_empty());
         assert_eq!(app.pong_output, "err: boom");
@@ -657,9 +672,11 @@ mod tests {
     #[test]
     fn sidebar_peer_row_selected_sets_menu_and_clears_pong_output() {
         let mut app = IcedIrohApp::default();
-        let _ = app.update(
-            SenderMessage::PingAndSaved(Ok(Duration::from_millis(7)), test_addr(1), None).into(),
-        );
+        let _ = app.update(SenderMessage::PingAndSaved(
+            Ok(millis(7)),
+            test_addr(1),
+            None,
+        ));
         assert!(!app.pong_output.is_empty());
 
         let _ = app.update(Message::MenuSelected(2));
@@ -737,12 +754,14 @@ mod tests {
     #[test]
     fn ping_clicked_with_valid_peer_row_does_not_report_lookup_error() {
         let mut app = IcedIrohApp::default();
-        let _ = app.update(
-            SenderMessage::PingAndSaved(Ok(Duration::from_millis(7)), test_addr(1), None).into(),
-        );
+        let _ = app.update(SenderMessage::PingAndSaved(
+            Ok(millis(7)),
+            test_addr(1),
+            None,
+        ));
         let _ = app.update(Message::MenuSelected(2));
 
-        let _ = app.update(SenderMessage::PingClicked.into());
+        let _ = app.update(SenderMessage::PingClicked);
 
         assert_eq!(app.pong_output, "");
     }
