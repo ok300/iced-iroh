@@ -367,12 +367,7 @@ impl IcedIrohApp {
 }
 
 fn ticket_copied_message(result: Result<(), clipboard::Error>) -> Message {
-    let res = match result {
-        Ok(()) => Ok(()),
-        Err(e) => Err(format!("{e:?}")),
-    };
-
-    ReceiverMessage::TicketCopied(res).into()
+    ReceiverMessage::TicketCopied(result.map_err(|e| format!("{e:?}"))).into()
 }
 
 async fn run_receiver() -> anyhow::Result<Arc<Router>> {
