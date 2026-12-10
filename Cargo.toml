@@ -9,6 +9,8 @@ derive_more = { version = "2.1.1", features = ["from"] }
 iced = { git = "https://github.com/iced-rs/iced", rev = "23b303cb3fe5285501146ad5bb67d378e7046cf6", features = ["tokio"] }
 iced_core = { git = "https://github.com/iced-rs/iced", rev = "23b303cb3fe5285501146ad5bb67d378e7046cf6" }
 iroh = "1.4.1"
-iroh-ping = "1.0.0"
 iroh-tickets = "1.0.0"
 tracing-subscriber = "0.3.23"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
