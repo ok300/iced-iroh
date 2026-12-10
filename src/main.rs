@@ -390,7 +390,9 @@ struct PingProtocol;
 impl ProtocolHandler for PingProtocol {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
         while let Ok(streams) = connection.accept_bi().await {
-            self.serve_stream(streams).await?;
+            // A single failed/reset stream must not abort the whole
+            // connection; keep accepting until `accept_bi` itself errors.
+            let _ = self.serve_stream(streams).await;
         }
         // The peer closed the connection.
         Ok(())
