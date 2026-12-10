@@ -134,7 +134,7 @@ impl IcedIrohApp {
             Ok(rtt) => {
                 let id = addr.id;
                 if self.peers.contains_key(&id) {
-                    self.pong_output = format!("err: endpoint {id} is already a peer");
+                    self.set_pong_output(Err(format!("endpoint {id} is already a peer")));
                 } else {
                     self.add_peer(addr, conn);
                     self.set_pong_output(Ok(rtt));
