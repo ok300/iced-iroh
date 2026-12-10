@@ -431,17 +431,11 @@ async fn run_ping(
     }
     // Otherwise (re)connect and keep the new connection warm.
     match ep.connect(addr, PING_ALPN).await {
-        Ok(conn) => ping_conn(conn).await,
-        Err(err) => (Err(err.to_string()), None),
-    }
-}
-
-/// Pings over a freshly established connection and returns the RTT together
-/// with the connection to keep warm.
-async fn ping_conn(conn: Connection) -> (Result<Duration, String>, Option<Connection>) {
-    match ping_over(&conn).await {
-        Ok(rtt) => (Ok(rtt), Some(conn)),
-        Err(err) => (Err(err.to_string()), None),
+        Ok(conn) => match ping_over(&conn).await {
+            Ok(rtt) => (Ok(rtt), Some(conn)),
+            Err(e) => (Err(e.to_string()), None),
+        },
+        Err(e) => (Err(e.to_string()), None),
     }
 }
 
